@@ -4005,9 +4005,10 @@ async function serveMode(client: Anthropic, cfg: Config, port: number) {
   server.listen(port, () => {
     console.log(`Homebase brain serving on :${port}`);
     console.log(`  health:  GET  /health`);
-    console.log(`  chat:    POST /chat  { sessionId, message }  (Bearer ${token})`);
+    console.log(`  chat:    POST /chat  { sessionId, message }  (Bearer <HOMEBASE_SERVER_TOKEN>)`);
     console.log(`  brief:   POST /briefing  (run + deliver now)`);
-    if (!process.env.HOMEBASE_SERVER_TOKEN) console.log(`\n  Auth token (set as HOMEBASE_SERVER_TOKEN on the app + Railway): ${token}`);
+    // Never print the token itself: logs are kept and readable by anyone with log access.
+    if (!process.env.HOMEBASE_SERVER_TOKEN) console.log(`\n  Auth token generated and saved as serverToken in ${FILE("config")} (set it as HOMEBASE_SERVER_TOKEN on the app + Railway)`);
   });
 
   // Daily job loops — each reschedules after its run so DST shifts self-correct.
