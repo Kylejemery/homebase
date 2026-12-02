@@ -1973,7 +1973,8 @@ you'll check back — then use check_phone_call when they ask, or on your next s
 // else stays on the strong orchestrator model. Set "haikuRouting": false in
 // config.json to disable.
 
-const STRONG_MODEL = "claude-sonnet-4-5";
+// Sonnet 4.5 was retired 2026-11-30 (every call 404'd); Sonnet 5.5 is its replacement.
+const STRONG_MODEL = "claude-sonnet-5-5";
 const FAST_MODEL = "claude-haiku-4-5";
 // Photo reading (recipes, printed lists, documents). Phone photos put small print
 // through a JPEG + API downscale; on those Haiku and Sonnet 4.5 stop reading and
@@ -2019,7 +2020,12 @@ async function runAgentTurn(client: Anthropic, history: Anthropic.MessageParam[]
   while (true) {
     const response = await createWithRetry(client, {
       model,
-      max_tokens: 1024,
+      max_tokens: 2048,
+      // Sonnet 5.5 thinks by default; "between_tools" keeps it thinking-off, the way
+      // Sonnet 4.5 ran here. Sonnet 5.5 only (Haiku rejects it). Cast until the SDK types include it.
+      ...(model === STRONG_MODEL
+        ? { thinking: { type: "between_tools" } as unknown as Anthropic.ThinkingConfigParam }
+        : {}),
       system: SYSTEM_PROMPT(),
       tools: TOOLS.map((t) => t.schema),
       messages: history,
