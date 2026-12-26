@@ -34,7 +34,9 @@ import { AsyncLocalStorage } from "async_hooks";
 
 // Which phone/session is driving the current agent turn — lets tools like
 // gmail_summary use the CALLER's personal credentials instead of household ones.
-const TURN_CTX = new AsyncLocalStorage<{ sessionId?: string }>();
+// `unattended` marks a scheduled run (briefing, debrief, nudge, reflection): nobody
+// asked for anything in that moment, so list items added there are only suggestions.
+const TURN_CTX = new AsyncLocalStorage<{ sessionId?: string; unattended?: boolean }>();
 
 // Set once in main(); lets tool handlers (e.g. fetch_webpage's PDF reader) make
 // their own model calls without threading the client through every signature.
@@ -180,7 +182,12 @@ interface AgentTool {
 
 // ── Named lists (grocery, todos, packing, ...) ─────────────────────────────
 
-type Lists = Record<string, { id: number; item: string; done: boolean }[]>;
+// `suggested` marks an item Homebase put on a list by itself (the restock check, a
+// scheduled run, or its own idea in chat). It sits on the list, visibly marked, until
+// someone approves it (the flag is dropped and it's an ordinary item) or clears it.
+// Items a person adds never carry it; items stored before this field existed are ordinary.
+type ListItem = { id: number; item: string; done: boolean; suggested?: true };
+type Lists = Record<string, ListItem[]>;
 
 const listsTool: AgentTool = {
   schema: {
@@ -188,16 +195,25 @@ const listsTool: AgentTool = {
     description:
       "Manage named household lists (e.g. 'grocery', 'todos', 'packing', 'hardware store'). " +
       "Actions: 'show' one list or all lists, 'add' an item, 'check' (mark done) by id, " +
-      "'remove' by id, 'clear_done' to purge completed items from a list, 'rename_list' (list → new_name), " +
+      "'approve' a suggested item by id (it becomes an ordinary item), " +
+      "'remove' by id (also how a suggested item is cleared), 'clear_done' to purge completed items from a list, " +
+      "'rename_list' (list → new_name), " +
       "'delete_list' to remove a whole list and its items. The grocery list can't be renamed or deleted. " +
-      "Confirm with the user before delete_list unless they explicitly asked for it.",
+      "Confirm with the user before delete_list unless they explicitly asked for it. " +
+      "Items Homebase added by itself show as suggested until someone approves or clears them.",
     input_schema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["show", "add", "check", "remove", "clear_done", "rename_list", "delete_list"] },
+        action: { type: "string", enum: ["show", "add", "check", "approve", "remove", "clear_done", "rename_list", "delete_list"] },
         list: { type: "string", description: "List name, lowercase. Omit with 'show' to see all lists." },
         item: { type: "string", description: "Item text (for 'add')" },
-        id: { type: "number", description: "Item id (for 'check'/'remove')" },
+        id: { type: "number", description: "Item id (for 'check'/'approve'/'remove')" },
+        suggested: {
+          type: "boolean",
+          description:
+            "For 'add': true when the item is your own idea and not something the person asked you to add in " +
+            "this message. It goes on the list marked as suggested by Homebase until someone approves or clears it.",
+        },
         new_name: { type: "string", description: "New list name (for 'rename_list')" },
       },
       required: ["action"],
@@ -211,37 +227,44 @@ const listsTool: AgentTool = {
         if (!name) {
           const names = Object.keys(lists);
           return names.length
-            ? names.map((n) => `${n} (${lists[n].filter((i) => !i.done).length} open)`).join("\n")
+            ? names
+                .map((n) => {
+                  const sug = lists[n].filter((i) => i.suggested && !i.done).length;
+                  return `${n} (${lists[n].filter((i) => !i.done).length} open${sug ? `, ${sug} of them suggested by Homebase` : ""})`;
+                })
+                .join("\n")
             : "No lists yet.";
         }
         const l = lists[name] ?? [];
         return l.length
-          ? `${name}:\n` + l.map((i) => `  [${i.done ? "x" : " "}] #${i.id} ${i.item}`).join("\n")
+          ? `${name}:\n` +
+            l
+              .map((i) => `  [${i.done ? "x" : " "}] #${i.id} ${i.item}${i.suggested ? " (suggested by Homebase, not approved yet)" : ""}`)
+              .join("\n")
           : `'${name}' is empty.`;
       }
       case "add": {
-        lists[name] ??= [];
-        const id = (lists[name].at(-1)?.id ?? 0) + 1;
-        lists[name].push({ id, item: input.item, done: false });
-        save("lists", lists);
-        return `Added to ${name}: #${id} ${input.item}`;
+        // A scheduled run can only suggest, whatever the model passes.
+        if (!name || !input.item) return "Need a list name and an item to add.";
+        const suggested = input.suggested === true || TURN_CTX.getStore()?.unattended === true;
+        const [added] = addToList(name, [String(input.item)], suggested);
+        return suggested
+          ? `Suggested for ${name}: #${added.id} ${input.item} (marked as suggested by Homebase until someone approves or clears it)`
+          : `Added to ${name}: #${added.id} ${input.item}`;
       }
       case "check": {
         const it = lists[name]?.find((i) => i.id === input.id);
         if (!it) return `No #${input.id} in ${name}.`;
         it.done = true;
+        delete it.suggested; // buying it settles the suggestion
         save("lists", lists);
         if (name === "grocery") logCheckoff(it.item);
         return `Checked off: ${it.item}`;
       }
-      case "remove": {
-        const l = lists[name] ?? [];
-        const idx = l.findIndex((i) => i.id === input.id);
-        if (idx === -1) return `No #${input.id} in ${name}.`;
-        const [r] = l.splice(idx, 1);
-        save("lists", lists);
-        return `Removed: ${r.item}`;
-      }
+      case "approve":
+        return approveItem(name ?? "", Number(input.id)).message;
+      case "remove":
+        return removeItem(name ?? "", Number(input.id)).message;
       case "clear_done": {
         if (!lists[name]) return `No list '${name}'.`;
         const before = lists[name].length;
@@ -283,6 +306,34 @@ function deleteList(name: string): { ok: boolean; message: string } {
   delete lists[name];
   save("lists", lists);
   return { ok: true, message: `Deleted list '${name}' (${count} item${count === 1 ? "" : "s"}).` };
+}
+
+// Approve a suggestion: it stays where it is and becomes an ordinary item.
+function approveItem(name: string, id: number): { ok: boolean; message: string } {
+  const lists = load<Lists>("lists", {});
+  const it = lists[name]?.find((i) => i.id === id);
+  if (!it) return { ok: false, message: `No #${id} in ${name}.` };
+  if (!it.suggested) return { ok: true, message: `'${it.item}' is already an ordinary item.` };
+  delete it.suggested;
+  save("lists", lists);
+  return { ok: true, message: `Approved: ${it.item}` };
+}
+
+// Remove an item. Clearing a grocery suggestion is remembered, so the restock
+// check doesn't put the same staple straight back the next morning.
+function removeItem(name: string, id: number): { ok: boolean; message: string } {
+  const lists = load<Lists>("lists", {});
+  const l = lists[name] ?? [];
+  const idx = l.findIndex((i) => i.id === id);
+  if (idx === -1) return { ok: false, message: `No #${id} in ${name}.` };
+  const [r] = l.splice(idx, 1);
+  save("lists", lists);
+  if (r.suggested && name === "grocery") {
+    const dismissed = load<Record<string, string>>("restock-dismissed", {});
+    dismissed[r.item.toLowerCase().trim()] = new Date().toISOString();
+    save("restock-dismissed", dismissed);
+  }
+  return { ok: true, message: `${r.suggested ? "Cleared suggestion" : "Removed"}: ${r.item}` };
 }
 
 // ── Calendar (local event store) ───────────────────────────────────────────
@@ -1903,7 +1954,9 @@ WHAT THE FAMILY CAN DO (answer "what can you do" questions from this, and guide 
   merged, tap a day, tap an event to edit, ＋ to add).
 - 📄 Scan button in the app header: photograph a document (school calendar, insurance card, wifi label)
   and its facts land in family_memory — retrievable by asking you.
-- Checked-off groceries teach the restock learner; staples bought on a steady rhythm get auto-added.
+- Checked-off groceries teach the restock learner; staples bought on a steady rhythm get SUGGESTED on the
+  grocery list. A suggestion sits on the list marked "Suggested by Homebase" until someone approves it (it
+  becomes an ordinary item) or clears it, in the Lists tab or by telling you. Checking one off also settles it.
 - You remember contacts (manage_contacts) — look up a saved number before calling/texting instead of
   asking again, and save new people automatically. When someone says "text/call <name>", find the contact first.
 - The app's Home page shows the family profile (manage_family: family name + members with roles). Add
@@ -1911,7 +1964,7 @@ WHAT THE FAMILY CAN DO (answer "what can you do" questions from this, and guide 
 - There's a communication log of every call and text. When the user asks to see their calls/texts/history,
   render a button to open it with this EXACT syntax: {{open:comms|View communication log}} (the app makes it tappable).
 DAILY RHYTHM (${tz}): restock check 05:30 → morning briefing ${cfg.briefingTime ?? "07:00"} (calendar,
-weather, important emails, commitments, restocked staples) → afternoon debrief ${cfg.debriefTime ?? "16:30"}
+weather, important emails, commitments, suggested staples) → afternoon debrief ${cfg.debriefTime ?? "16:30"}
 (today's recap + tomorrow + tomorrow's school lunch) → evening nudge ${cfg.nudgeTime ?? "20:00"} (only when something warrants it:
 early events, conflicts, emails with dates not on the calendar) → habit reflection ${cfg.reflectionTime ?? "21:30"}
 (silent). All delivered as push notifications and shown in the app's chat feed.
@@ -1929,6 +1982,10 @@ it into a tappable button): {{dial:Label|code}} — put the household line's num
 Recommend "Forward missed calls" so they still get calls normally and only unanswered ones reach the assistant.
 Resolve relative dates ("Saturday", "tomorrow") to ISO datetimes yourself before calling calendar tools.
 Proactively store useful facts in family_memory when people mention them.
+LIST SUGGESTIONS: add a list item as an ordinary item only when the person asked for it in this message.
+Anything you put on a list on your own initiative goes in with suggested:true, and say that you suggested it.
+When they say to keep a suggestion use manage_lists 'approve'; when they say to drop it use 'remove'.
+Never approve a suggestion yourself.
 Be concise and practical — you're texting busy parents, not writing essays.
 ERRAND CHAINS: for multi-step requests ("book the haircut, add it to the calendar, text Aundrea the time"),
 present ONE combined plan and get ONE confirmation covering every outward action (calls, texts) — then execute
@@ -2105,7 +2162,8 @@ const MORNING_BRIEFING_TASK = (cfg: Config) =>
 2. Current weather${cfg.homeCity ? ` in ${cfg.homeCity}` : " (look for a home city in family_memory; if none, skip weather)"}.
 3. Important emails — if Gmail is connected (gmail_summary), pick out the 2-4 that actually matter; skip newsletters/receipts. If not connected, omit this section silently.
 4. Open items across all lists (skip empty ones). Check family_memory for a 'restock-report' entry —
-   if it's dated today, mention which staples were auto-added and invite removing any not needed.
+   if it's dated today, mention which staples Homebase suggested and that each one waits on the grocery
+   list to be approved or cleared.
 5. Open commitments (manage_commitments list) — surface anything due today or overdue and ask
    whether to act; never act on one unprompted.
 Check family_memory for 'habit' entries and tailor the briefing to them (e.g. lead with what this family checks first).
@@ -2185,7 +2243,8 @@ async function taskMode(client: Anthropic, cfg: Config, task: string, toTelegram
   const isBriefing = task === "morning-briefing";
   if (isBriefing) task = MORNING_BRIEFING_TASK(cfg);
   const history: Anthropic.MessageParam[] = [{ role: "user", content: task }];
-  const result = await runAgentTurn(client, history);
+  // the briefing preset is a scheduled run; a typed --task is a person's own request
+  const result = await TURN_CTX.run({ unattended: isBriefing }, () => runAgentTurn(client, history));
   let delivered = false;
   if (toTelegram && cfg.telegramBotToken && cfg.telegramOwnerChatId) {
     const res: any = await fetch(`https://api.telegram.org/bot${cfg.telegramBotToken}/sendMessage`, {
@@ -2406,7 +2465,7 @@ async function runBriefingAndDeliver(client: Anthropic, kind: "morning" | "debri
   const task = kind === "debrief" ? AFTERNOON_DEBRIEF_TASK(cfg) : MORNING_BRIEFING_TASK(cfg);
   const title = kind === "debrief" ? "Afternoon debrief" : "Morning briefing";
   const history: Anthropic.MessageParam[] = [{ role: "user", content: task }];
-  const result = await runAgentTurn(client, history, false);
+  const result = await TURN_CTX.run({ unattended: true }, () => runAgentTurn(client, history, false));
   recordFeed(title, result, undefined, "briefing");
   const report: string[] = [];
   if (pushCount) report.push(await sendExpoPush(title, result, undefined, job));
@@ -2767,7 +2826,7 @@ async function runNudgeAndDeliver(client: Anthropic): Promise<string> {
   const hasTelegram = !!(cfg.telegramBotToken && cfg.telegramOwnerChatId);
   if (!pushCount && !hasTelegram) return "Skipped: no delivery targets.";
   const history: Anthropic.MessageParam[] = [{ role: "user", content: NUDGE_TASK(cfg) }];
-  const result = (await runAgentTurn(client, history, false)).trim();
+  const result = (await TURN_CTX.run({ unattended: true }, () => runAgentTurn(client, history, false))).trim();
   if (/^NOTHING\b/i.test(result)) return "Quiet night — nothing worth a nudge.";
   recordFeed("Heads up for tomorrow", result, undefined, "nudge");
   const report: string[] = [];
@@ -2813,7 +2872,7 @@ async function runNightlyReflection(client: Anthropic): Promise<string> {
   }
   const transcript = entries.slice(-60).map((e) => `[${e.sid}] ${e.text}`).join("\n");
   const history: Anthropic.MessageParam[] = [{ role: "user", content: REFLECTION_TASK(transcript) }];
-  await runAgentTurn(client, history, false);
+  await TURN_CTX.run({ unattended: true }, () => runAgentTurn(client, history, false));
   save("reflection-state", { lastRun: new Date(now).toISOString() });
   const stored: string[] = [];
   for (const m of history) {
@@ -2961,12 +3020,14 @@ function logCheckoff(item: string) {
 }
 
 // Recurring restock: items checked off ≥3 times on a steady cadence (3–21 days),
-// overdue by their own rhythm, and not already on the list → pre-add them.
+// overdue by their own rhythm, and not already on the list → put them on the
+// grocery list as suggestions, for the family to approve or clear.
 // Purely statistical — no model call. The morning briefing announces the result.
 function runRestock(): string {
   const log = load<{ item: string; at: string }[]>("restock-log", []);
   const lists = load<Lists>("lists", {});
   const openNames = new Set((lists["grocery"] ?? []).filter((i) => !i.done).map((i) => i.item.toLowerCase().trim()));
+  const dismissed = load<Record<string, string>>("restock-dismissed", {});
   const byItem = new Map<string, number[]>();
   for (const e of log) {
     const k = e.item;
@@ -2982,16 +3043,18 @@ function runRestock(): string {
     const gaps = recent.slice(1).map((t, i) => t - recent[i]).sort((a, b) => a - b);
     const median = gaps[Math.floor(gaps.length / 2)];
     if (median < 3 * 86400000 || median > 21 * 86400000) continue; // steady household cadence only
-    if (now - recent[recent.length - 1] < median) continue; // not due yet by its own rhythm
-    addToList("grocery", [name]);
+    // a cleared suggestion counts like a purchase: wait one more of its usual gaps before suggesting again
+    const lastSeen = Math.max(recent[recent.length - 1], Date.parse(dismissed[name] ?? "") || 0);
+    if (now - lastSeen < median) continue; // not due yet by its own rhythm
+    addToList("grocery", [name], true);
     added.push(name);
   }
   if (added.length) {
     const mem = load<Record<string, string>>("memory", {});
-    mem["restock-report"] = `${new Date().toISOString().slice(0, 10)}: auto-added ${added.join(", ")} (based on the family's buying rhythm)`;
+    mem["restock-report"] = `${new Date().toISOString().slice(0, 10)}: suggested ${added.join(", ")} for the grocery list (based on the family's buying rhythm); each waits there to be approved or cleared`;
     save("memory", mem);
   }
-  return added.length ? `Restocked: ${added.join(", ")}` : "No restock due.";
+  return added.length ? `Suggested: ${added.join(", ")}` : "No restock due.";
 }
 
 // Photo of any printed list (school supply sheet, packing list, team snack
@@ -3030,13 +3093,14 @@ async function extractListItems(
   }
 }
 
-function addToList(listName: string, items: string[]): { id: number; item: string }[] {
+// `suggested` = Homebase is adding these by itself; they wait for approve/clear.
+function addToList(listName: string, items: string[], suggested = false): { id: number; item: string }[] {
   const lists = load<Lists>("lists", {});
   lists[listName] ??= [];
   const added: { id: number; item: string }[] = [];
   for (const item of items) {
     const id = (lists[listName].at(-1)?.id ?? 0) + 1;
-    lists[listName].push({ id, item, done: false });
+    lists[listName].push(suggested ? { id, item, done: false, suggested: true } : { id, item, done: false });
     added.push({ id, item });
   }
   save("lists", lists);
@@ -3138,6 +3202,8 @@ main{flex:1;display:grid;grid-template-columns:2fr 1fr;gap:1.6vmin;min-height:0}
 #grocery{flex:1.4;overflow:hidden}
 .g{display:flex;align-items:center;gap:1.2vmin;padding:.7vmin 0;font-size:2.4vmin;cursor:pointer}
 .g .box{width:2.6vmin;height:2.6vmin;border:.3vmin solid var(--dim);border-radius:.7vmin;flex:none}
+.g.sug .box{border-style:dashed;border-color:var(--accent)}
+.g .tag{color:var(--accent);font-size:1.7vmin;font-weight:700;margin-left:auto;white-space:nowrap}
 .chips{display:flex;flex-wrap:wrap;gap:1vmin}
 .chip{background:var(--card2);border:1px solid var(--border);border-radius:2vmin;padding:.8vmin 1.5vmin;font-size:2vmin}
 .chip b{color:var(--accent)}
@@ -3176,7 +3242,7 @@ const label=i===0?"Today":i===1?"Tomorrow":dt.toLocaleDateString("en-US",{weekda
 days.push(\`<div class="day"><div class="dayname\${i===0?" today":""}">\${label}</div>\${
 evs.length?evs.map(e=>\`<div class="ev"><span class="dot" style="background:\${memberColor(e,d.members)}"></span><span class="t">\${timeLabel(e)}</span><span>\${esc(e.title)}</span>\${e.who?\`<span class="who">· \${esc(e.who)}</span>\`:""}</div>\`).join(""):'<div class="none">Nothing scheduled</div>'}</div>\`)}
 document.getElementById("days").innerHTML=days.join("");
-document.getElementById("glist").innerHTML=d.grocery.length?d.grocery.slice(0,12).map(g=>\`<div class="g" onclick="toggle(\${g.id})"><span class="box"></span>\${esc(g.item)}</div>\`).join("")+(d.grocery.length>12?\`<div class="none">+\${d.grocery.length-12} more</div>\`:""):'<div class="none">List is empty 🎉</div>';
+document.getElementById("glist").innerHTML=d.grocery.length?d.grocery.slice(0,12).map(g=>\`<div class="g\${g.suggested?" sug":""}" onclick="toggle(\${g.id})"><span class="box"></span>\${esc(g.item)}\${g.suggested?'<span class="tag">Homebase suggests</span>':""}</div>\`).join("")+(d.grocery.length>12?\`<div class="none">+\${d.grocery.length-12} more</div>\`:""):'<div class="none">List is empty 🎉</div>';
 const cds=[];const seen=new Set();
 for(const e of d.events){const dd=Math.round((new Date(e.start.slice(0,10)+"T12:00")-new Date(now.getFullYear(),now.getMonth(),now.getDate(),12))/86400000);
 if(dd>=2&&dd<=30&&!seen.has(e.title)){seen.add(e.title);cds.push(\`<span class="chip"><b>\${dd} days</b> · \${esc(e.title)}</span>\`);if(cds.length>=4)break}}
@@ -3575,6 +3641,7 @@ async function serveMode(client: Anthropic, cfg: Config, port: number) {
           const it = (lists["grocery"] ?? []).find((i) => i.id === Number(id));
           if (!it) return send(404, { error: "no such item" });
           it.done = !it.done;
+          if (it.done) delete it.suggested; // buying it settles the suggestion
           save("lists", lists);
           if (it.done) logCheckoff(it.item);
           return send(200, { ok: true });
@@ -3745,9 +3812,17 @@ async function serveMode(client: Anthropic, cfg: Config, port: number) {
         const it = lists[String(list).toLowerCase()]?.find((i) => i.id === Number(id));
         if (!it) return send(404, { error: `no #${id} in ${list}` });
         it.done = !it.done;
+        if (it.done) delete it.suggested; // buying it settles the suggestion
         save("lists", lists);
         if (it.done && String(list).toLowerCase() === "grocery") logCheckoff(it.item);
         return send(200, { lists });
+      }
+
+      // Approve a suggestion Homebase added by itself: it becomes an ordinary item.
+      if (req.method === "POST" && url.pathname === "/lists/approve") {
+        const { list, id } = JSON.parse((await readBody(req)) || "{}");
+        const r = approveItem(String(list ?? "").toLowerCase(), Number(id));
+        return send(r.ok ? 200 : 404, r.ok ? { lists: load<Lists>("lists", {}) } : { error: `no #${id} in ${list}` });
       }
 
       if (req.method === "POST" && url.pathname === "/lists/clear_done") {
@@ -3763,13 +3838,8 @@ async function serveMode(client: Anthropic, cfg: Config, port: number) {
 
       if (req.method === "POST" && url.pathname === "/lists/remove") {
         const { list, id } = JSON.parse((await readBody(req)) || "{}");
-        const lists = load<Lists>("lists", {});
-        const arr = lists[String(list).toLowerCase()] ?? [];
-        const idx = arr.findIndex((i) => i.id === Number(id));
-        if (idx === -1) return send(404, { error: `no #${id} in ${list}` });
-        arr.splice(idx, 1);
-        save("lists", lists);
-        return send(200, { lists });
+        const r = removeItem(String(list ?? "").toLowerCase(), Number(id));
+        return send(r.ok ? 200 : 404, r.ok ? { lists: load<Lists>("lists", {}) } : { error: `no #${id} in ${list}` });
       }
 
       if (req.method === "POST" && url.pathname === "/lists/rename") {
